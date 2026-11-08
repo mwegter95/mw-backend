@@ -102,7 +102,8 @@ Replace `ashley@example.com` with the email Ashley registers with on michaelwegt
 
 > **Also on this server:** `/jobs/local-ai` (`inbox_local_ai.py`), the inbox dashboard's optional
 > "Sort on wegter-pc". It uses the same LM Studio settings below, needs no extra setup, and only the
-> inbox owner can call it. See INBOX.md.
+> inbox owner can call it. It sends up to 4 calls at once (`INBOX_AI_PARALLEL`), so keep LM Studio's
+> Max Concurrent Predictions at 4 or more and load the model with about 32k context. See INBOX.md.
 
 ## 5. Cloudflare tunnel (a new one, just for wegter-pc)
 

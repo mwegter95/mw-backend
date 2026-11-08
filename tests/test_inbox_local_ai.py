@@ -1,6 +1,8 @@
 """Inbox sorting on wegter-pc's LM Studio (inbox_local_ai.py), with LM Studio faked."""
 import json
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -19,9 +21,20 @@ class FakeLMStudio:
     def __init__(self):
         self.requests = []
         self.mode = "ok"
+        self.release = threading.Event()   # mode "hold": answers wait for this
+        self.in_flight = 0
+        self.most_at_once = 0
+        self._count = threading.Lock()
 
     def post(self, url, json=None, timeout=None, headers=None):
         self.requests.append({"url": url, "json": json, "timeout": timeout})
+        if self.mode == "hold":
+            with self._count:
+                self.in_flight += 1
+                self.most_at_once = max(self.most_at_once, self.in_flight)
+            self.release.wait(5)
+            with self._count:
+                self.in_flight -= 1
         if self.mode == "down":
             raise requests.ConnectionError("refused")
         if self.mode == "slow":
@@ -33,11 +46,11 @@ class FakeLMStudio:
             return _Resp({"choices": [{"message": {"content": "<think>hmm"}, "finish_reason": "length"}]})
         else:
             ids = schema["properties"]["actions"]["items"]["properties"]["id"]["enum"]
-            acts = [{"id": i, "summary": f"About {i}", "labels": ["A. Read"], "importance": "high" if i == "t1" else "low",
+            acts = [{"id": i, "labels": ["A. Read"], "importance": "high" if i == "t1" else "low",
                      "personal": i == "t1", "archive_ok": i != "t1"} for i in ids]
-            acts.append({"id": "invented", "summary": "", "labels": [], "importance": "low", "personal": False,
+            acts.append({"id": "invented", "labels": [], "importance": "low", "personal": False,
                          "archive_ok": True})
-            content = "```json\n" + __import__("json").dumps({"actions": acts, "summary": "One needs you."}) + "\n```"
+            content = "```json\n" + __import__("json").dumps({"actions": acts}) + "\n```"
         return _Resp({"model": "google/gemma-4-12b-qat",
                       "choices": [{"message": {"content": content}, "finish_reason": "stop"}]})
 
@@ -85,18 +98,23 @@ def test_only_the_inbox_owner_can_use_it(client):
     assert client.get("/jobs/local-ai/health", headers=auth(2, "ashley@example.com")).status_code == 403
     health = client.get("/jobs/local-ai/health", headers=auth()).get_json()
     assert health["ok"] is True and health["model_ready"] is True
+    assert health["parallel"] == lai.PARALLEL and health["running"] == 0 and health["busy"] is False
 
 
 def test_sort_returns_one_clean_action_per_email(client):
     out = client.post("/jobs/local-ai/inbox/sort", json=BODY, headers=auth()).get_json()
     assert [a["id"] for a in out["actions"]] == ["t1", "t2"], "invented ids are dropped"
-    assert out["actions"][0] == {"id": "t1", "summary": "About t1", "labels": ["A. Read"], "importance": "high",
+    assert out["actions"][0] == {"id": "t1", "labels": ["A. Read"], "importance": "high",
                                  "personal": True, "archive_ok": False}
-    assert out["summary"] == "One needs you." and out["missing"] == []
+    assert out["missing"] == []
     sent = client.fake.requests[0]["json"]
     schema = sent["response_format"]["json_schema"]["schema"]
     assert schema["properties"]["actions"]["minItems"] == 2
-    assert schema["properties"]["actions"]["items"]["properties"]["id"]["enum"] == ["t1", "t2"]
+    item = schema["properties"]["actions"]["items"]
+    assert item["properties"]["id"]["enum"] == ["t1", "t2"]
+    assert "summary" not in item["properties"] and "summary" not in schema["properties"], \
+        "no summaries: the dashboard shows each email's own text"
+    assert sent["max_tokens"] <= 200 + 100 * 2
     assert sent["messages"][0]["content"] == BODY["prompt"]
     assert client.fake.requests[0]["timeout"] < 100, "must finish inside Cloudflare's 100 s"
 
@@ -119,13 +137,48 @@ def test_failures_say_what_to_do_and_never_502(client, mode, code, words):
     assert r.get_json()["code"] == code and words in r.get_json()["error"]
 
 
-def test_one_call_at_a_time(client):
-    lai._busy.acquire()
-    try:
-        r = client.post("/jobs/local-ai/inbox/sort", json=BODY, headers=auth())
-        assert r.status_code == 409 and r.get_json()["code"] == "busy"
-    finally:
-        lai._busy.release()
+def test_several_calls_run_at_once_and_one_more_waits(client, monkeypatch):
+    monkeypatch.setattr(lai, "_slots", lai._Slots(3))
+    client.fake.mode = "hold"
+    results = []
+
+    def sort():
+        results.append(client.post("/jobs/local-ai/inbox/sort", json=BODY, headers=auth()).status_code)
+
+    threads = [threading.Thread(target=sort) for _ in range(3)]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + 5
+    while client.fake.in_flight < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert client.fake.in_flight == 3, "three calls reach LM Studio together"
+    assert client.get("/jobs/local-ai/health", headers=auth()).get_json()["busy"] is True
+    r = client.post("/jobs/local-ai/inbox/sort", json=BODY, headers=auth())
+    assert r.status_code == 409 and r.get_json()["code"] == "busy", "a fourth finds every slot taken"
+    client.fake.release.set()
+    for t in threads:
+        t.join(5)
+    assert results == [200, 200, 200] and client.fake.most_at_once == 3
+    assert lai._slots.used == 0, "every slot is given back"
+    client.fake.mode = "ok"
+    assert client.post("/jobs/local-ai/inbox/sort", json=BODY, headers=auth()).status_code == 200
+
+
+def test_a_failed_call_gives_its_slot_back(client, monkeypatch):
+    monkeypatch.setattr(lai, "_slots", lai._Slots(1))
+    client.fake.mode = "down"
+    assert client.post("/jobs/local-ai/inbox/sort", json=BODY, headers=auth()).status_code == 424
+    client.fake.mode = "ok"
+    assert client.post("/jobs/local-ai/inbox/sort", json=BODY, headers=auth()).status_code == 200
+
+
+@pytest.mark.parametrize("value,expected", [(None, 4), ("2", 2), ("0", 1), ("99", 8), ("lots", 4)])
+def test_parallel_setting(monkeypatch, value, expected):
+    if value is None:
+        monkeypatch.delenv("INBOX_AI_PARALLEL", raising=False)
+    else:
+        monkeypatch.setenv("INBOX_AI_PARALLEL", value)
+    assert lai._parallel_setting() == expected
 
 
 def test_summarize_writes_the_batch_note(client):

@@ -7,8 +7,8 @@ the inbox dashboard in the browser carries the emails here (from the Surface's /
 a few at a time, and posts the answers back to the Surface's /inbox/triage/apply. LM Studio stays
 on localhost, exactly as JOBSCOUT_SETUP.md sets it up.
 
-  GET  /jobs/local-ai/health            is LM Studio up, and is the configured model there?
-  POST /jobs/local-ai/inbox/sort        {prompt, emails, ids} → {actions, summary, model, seconds}
+  GET  /jobs/local-ai/health            is LM Studio up, is the configured model there, how many calls at once?
+  POST /jobs/local-ai/inbox/sort        {prompt, emails, ids} → {actions, model, seconds, missing}
   POST /jobs/local-ai/inbox/summarize   {lines} → {summary}
 
 Owner only: a valid michaelwegter.com sign-in (checked like Job Scout's, against the Surface's
@@ -16,8 +16,12 @@ Owner only: a valid michaelwegter.com sign-in (checked like Job Scout's, against
 (JOBS_AI_API_BASE, JOBS_AI_MODEL, JOBS_AI_API_KEY).
 
 Every call finishes in under ~90 s, inside Cloudflare's 100 s limit — that is why the browser sends
-a handful of emails per call. Failures answer 424 (never 502/504: Cloudflare swaps those for a page
-without CORS headers) or 409 when LM Studio is already busy with an inbox sort.
+a handful of emails per call. Up to INBOX_AI_PARALLEL calls (default 4, LM Studio's default "Max
+Concurrent Predictions") run at once, and LM Studio batches them together on the GPU; /health
+reports the number so the browser sends that many. The model writes no per-email summary — the
+dashboard shows each email's own subject and opening text — so each answer is only ids, labels and
+flags. Failures answer 424 (never 502/504: Cloudflare swaps those for a page without CORS headers),
+or 409 when every slot is taken.
 """
 from __future__ import annotations
 
@@ -42,11 +46,47 @@ OWNER_EMAIL = (os.environ.get("INBOX_OWNER_EMAIL") or "zweetztuph@gmail.com").st
 MAX_EMAILS_PER_CALL = 12
 MAX_TEXT = 60000
 CALL_TIMEOUT = 85          # seconds; Cloudflare gives up at 100
-TOKENS_PER_EMAIL = 220
+TOKENS_PER_EMAIL = 100     # id, labels and flags only: no per-email summary
 FAILED = 424
 IMPORTANCE = ["high", "medium", "low"]
 
-_busy = threading.Lock()   # one inbox call at a time on the GPU
+
+def _parallel_setting() -> int:
+    try:
+        n = int(os.environ.get("INBOX_AI_PARALLEL") or 4)
+    except ValueError:
+        n = 4
+    return max(1, min(8, n))
+
+
+PARALLEL = _parallel_setting()
+
+
+class _Slots:
+    """At most `size` inbox calls on the GPU at once; a call that finds them all taken gets 409."""
+
+    def __init__(self, size: int):
+        self.size = size
+        self.used = 0
+        self._lock = threading.Lock()
+
+    def take(self) -> bool:
+        with self._lock:
+            if self.used >= self.size:
+                return False
+            self.used += 1
+            return True
+
+    def give(self) -> None:
+        with self._lock:
+            self.used = max(0, self.used - 1)
+
+    @property
+    def full(self) -> bool:
+        return self.used >= self.size
+
+
+_slots = _Slots(PARALLEL)
 
 
 def require_owner(f):
@@ -60,18 +100,19 @@ def require_owner(f):
 
 
 def sort_schema(ids: list[str]) -> dict:
-    """Strict JSON schema: exactly one action per email, ids limited to the ones sent."""
+    """Strict JSON schema: exactly one action per email, ids limited to the ones sent. No summaries,
+    per email or per call: they were most of the tokens generated, and the batch note is written
+    once at the end by /inbox/summarize."""
     return {
-        "type": "object", "additionalProperties": False, "required": ["actions", "summary"],
+        "type": "object", "additionalProperties": False, "required": ["actions"],
         "properties": {
             "actions": {
                 "type": "array", "minItems": len(ids), "maxItems": len(ids),
                 "items": {
                     "type": "object", "additionalProperties": False,
-                    "required": ["id", "summary", "labels", "importance", "personal", "archive_ok"],
+                    "required": ["id", "labels", "importance", "personal", "archive_ok"],
                     "properties": {
                         "id": {"type": "string", "enum": ids},
-                        "summary": {"type": "string", "maxLength": 300},
                         "labels": {"type": "array", "minItems": 1, "maxItems": 2,
                                    "items": {"type": "string", "maxLength": 80}},
                         "importance": {"type": "string", "enum": IMPORTANCE},
@@ -80,7 +121,6 @@ def sort_schema(ids: list[str]) -> dict:
                     },
                 },
             },
-            "summary": {"type": "string", "maxLength": 600},
         },
     }
 
@@ -91,8 +131,8 @@ SUMMARY_SCHEMA = {
 }
 
 SUMMARY_PROMPT = """You write the note at the top of Michael's inbox after his email was sorted.
-Given one line per email (sender, subject, importance, what it is), write 2-3 plain sentences: what needs
-Michael and by when, then what was routine. No greeting, no lists. Answer with JSON only."""
+Given one line per email (sender, subject, importance, then the start of the email), write 2-3 plain
+sentences: what needs Michael and by when, then what was routine. No greeting, no lists. Answer with JSON only."""
 
 
 class LocalAIError(RuntimeError):
@@ -145,7 +185,7 @@ def health():
     ok, models = jobs_ai.health()
     model = jobs_config.ai_model()
     return jsonify({"ok": ok, "model": model, "model_ready": ok and (not models or model in models),
-                    "models": models, "busy": _busy.locked()})
+                    "models": models, "busy": _slots.full, "running": _slots.used, "parallel": _slots.size})
 
 
 @local_ai_bp.post("/inbox/sort")
@@ -163,33 +203,32 @@ def inbox_sort():
         return jsonify({"error": "Send the prompt, the emails and their ids."}), 400
     if len(ids) > MAX_EMAILS_PER_CALL or len(emails) + len(prompt) > MAX_TEXT:
         return jsonify({"error": f"Send at most {MAX_EMAILS_PER_CALL} emails per call."}), 413
-    if not _busy.acquire(blocking=False):
+    if not _slots.take():
         return jsonify({"error": "wegter-pc is already sorting. Wait for it to finish.", "code": "busy"}), 409
     started = time.monotonic()
     try:
         messages = [{"role": "system", "content": prompt},
                     {"role": "user", "content": f"EMAILS ({len(ids)})\n\n{emails}"}]
         result, model = complete(messages, sort_schema(ids), "inbox_sort",
-                                 max_tokens=min(4096, 400 + TOKENS_PER_EMAIL * len(ids)))
+                                 max_tokens=min(4096, 200 + TOKENS_PER_EMAIL * len(ids)))
     except LocalAIError as e:
         log.info("[local-ai] inbox sort of %d emails failed: %s", len(ids), e)
         return _fail(e)
     finally:
-        _busy.release()
+        _slots.give()
     actions, seen = [], set()
     for a in result.get("actions") or []:
         if isinstance(a, dict) and a.get("id") in ids and a["id"] not in seen:
             seen.add(a["id"])
             actions.append({
                 "id": a["id"],
-                "summary": str(a.get("summary") or "")[:300],
                 "labels": [str(x).strip()[:80] for x in (a.get("labels") or []) if str(x).strip()][:2],
                 "importance": a.get("importance") if a.get("importance") in IMPORTANCE else "low",
                 "personal": a.get("personal") is True,
                 "archive_ok": a.get("archive_ok") is True,
             })
-    return jsonify({"actions": actions, "summary": str(result.get("summary") or "")[:600], "model": model,
-                    "seconds": round(time.monotonic() - started, 1), "missing": [i for i in ids if i not in seen]})
+    return jsonify({"actions": actions, "model": model, "seconds": round(time.monotonic() - started, 1),
+                    "missing": [i for i in ids if i not in seen]})
 
 
 @local_ai_bp.post("/inbox/summarize")
@@ -199,7 +238,7 @@ def inbox_summarize():
     lines = [str(x).strip()[:400] for x in (body.get("lines") or []) if str(x).strip()][:100]
     if not lines:
         return jsonify({"error": "Nothing to summarize."}), 400
-    if not _busy.acquire(blocking=False):
+    if not _slots.take():
         return jsonify({"error": "wegter-pc is busy.", "code": "busy"}), 409
     try:
         result, _ = complete([{"role": "system", "content": SUMMARY_PROMPT},
@@ -208,5 +247,5 @@ def inbox_summarize():
     except LocalAIError as e:
         return _fail(e)
     finally:
-        _busy.release()
+        _slots.give()
     return jsonify({"summary": str(result.get("summary") or "")[:600]})

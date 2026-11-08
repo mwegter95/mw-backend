@@ -231,7 +231,7 @@ def match_person(email: str, people: list[dict]) -> dict | None:
 DEFAULT_PROMPT = """You sort Michael's Gmail. For each email below, decide where it belongs and whether he needs to see it.
 
 Return ONLY JSON, exactly this shape, with no prose and no code fence:
-{"actions":[{"id":"<copy the ID line exactly>","summary":"<one plain sentence: what it is, plus any date, amount or deadline>","labels":["<label>"],"importance":"high|medium|low","personal":false,"archive_ok":true}],"summary":"<2-3 sentences about the whole batch: what needs Michael and what can wait>"}
+{"actions":[{"id":"<copy the ID line exactly>","labels":["<label>"],"importance":"high|medium|low","personal":false,"archive_ok":true}],"summary":"<2-3 sentences about the whole batch: what needs Michael and what can wait>"}
 
 Rules
 - Exactly one action per email, and copy every ID exactly.
@@ -244,10 +244,11 @@ Rules
 - archive_ok: false for high-importance and personal email; true for everything else.
 - These people are family or close contacts. Their email is always personal and never archived:
 {{people}}
-- The summary should stand on its own: who it's from, what it is, and any date, amount or deadline."""
+- Don't summarize individual emails: the dashboard shows each one's own subject and opening lines.
+  The only summary is the one for the whole batch."""
 
 JSON_SHAPE_REMINDER = (
-    'Return ONLY JSON of the form {"actions":[{"id":"...","summary":"...","labels":["..."],'
+    'Return ONLY JSON of the form {"actions":[{"id":"...","labels":["..."],'
     '"importance":"high|medium|low","personal":false,"archive_ok":true}],"summary":"..."}.'
 )
 

@@ -84,6 +84,14 @@ def test_prompt_fills_labels_and_people_and_rescues_formatless_prompts():
     assert custom.endswith(core.JSON_SHAPE_REMINDER)
 
 
+def test_default_prompt_asks_for_no_per_email_summary():
+    """The dashboard shows each email's own subject and opening text; only the batch gets a summary."""
+    shape = json.loads(core.DEFAULT_PROMPT.split("no code fence:\n", 1)[1].split("\n", 1)[0])
+    assert set(shape["actions"][0]) == {"id", "labels", "importance", "personal", "archive_ok"}
+    assert "summary" in shape
+    assert '"summary":"..."}]' not in core.JSON_SHAPE_REMINDER and '"id":"...","labels"' in core.JSON_SHAPE_REMINDER
+
+
 def test_export_blocks_match_the_sheet_format():
     tz = timezone(timedelta(hours=-5))
     text = core.export_blocks([{"id": "t1", "from": "A <a@x>", "subject": "Hi", "date": "2026-10-10T14:05:00.000Z",

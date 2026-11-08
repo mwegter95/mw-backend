@@ -37,7 +37,7 @@ This server never calls an AI itself. Every path ends in the script's same apply
 | Way | What happens |
 |---|---|
 | **Copy for Claude** (default) | `/triage/export` returns the prompt plus the same `---EMAIL-n---` blocks the Sheet export uses. Copy them into Claude, then paste Claude's JSON back; it goes to `/triage/apply` (fences, prose and curly quotes are tolerated). An optional review comes first. |
-| **Sort on wegter-pc** | The browser takes the same export to LM Studio on wegter-pc, 8 emails per call (`inbox_local_ai.py` at `jobs.michaelwegter.com/jobs/local-ai`), asks it for the batch note, then posts everything to `/triage/apply` with `source: wegter-pc` (reviewed by default). The Surface never talks to wegter-pc, and LM Studio stays on localhost. |
+| **Sort on wegter-pc** | The browser takes the same export to LM Studio on wegter-pc, 8 emails per call and up to 4 calls at once (`inbox_local_ai.py` at `jobs.michaelwegter.com/jobs/local-ai`), asks it for the batch note, then posts everything to `/triage/apply` with `source: wegter-pc` (reviewed by default). The Surface never talks to wegter-pc, and LM Studio stays on localhost. |
 | **The Sheet / old web page** | Unchanged. After each apply the script signs and POSTs the batch to `/inbox/ingest`. |
 
 Each export remembers who sent what. That way the review shows sender and subject, and family and close contacts (Settings) are marked personal and kept in the inbox, whatever Claude or Gemma said.
@@ -47,8 +47,9 @@ Each export remembers who sent what. That way the review shows sender and subjec
 `jobscout_server.py` now also serves `inbox_local_ai.py`, so wegter-pc picks it up on its next pull. It uses Job Scout's LM Studio settings (`JOBS_AI_API_BASE`, `JOBS_AI_MODEL`) and sign-in check, and only `INBOX_OWNER_EMAIL` may use it.
 
 - Each call carries at most 12 emails and finishes in under 90 seconds, inside Cloudflare's 100-second limit.
-- A strict JSON schema limits the model to the exact email ids it was sent.
-- While a call is running, others get 409 and the page waits.
+- A strict JSON schema limits the model to the exact email ids it was sent, and to labels, importance and two flags. It writes **no per-email summary**: the dashboard shows each email's own subject and opening text (the list prefers `snippet` over any stored `summary`). The default prompt no longer asks Claude for one either; only the batch gets a summary. Generating those summaries was most of the time each call took.
+- **Several calls at once.** Up to `INBOX_AI_PARALLEL` calls (default 4, at most 8) run together, and LM Studio batches them on the GPU. `/health` reports `parallel`, and the page sends that many. A wegter-pc that doesn't report it is treated as one at a time. Past the limit, a call gets 409 and the page waits. The first failing call stops the rest.
+- **LM Studio settings for this** (model loader → Show advanced settings): *Max Concurrent Predictions* at least `INBOX_AI_PARALLEL` (its default is 4, LM Studio 0.4.0+), and a *Context Length* of about 32768. The context is shared by all running calls, and four calls of 8 emails need roughly 20k tokens together. If calls fail or time out, raise the context, or set `INBOX_AI_PARALLEL=2` in wegter-pc's `.env`.
 - If wegter-pc is asleep or LM Studio is closed, the dashboard says so and Copy for Claude still works.
 
 ## Read, unread and the daily counts
