@@ -106,6 +106,7 @@ own page, which has no CORS headers, so the browser would only report "CORS erro
 | Sent back a web page instead of JSON | The web app wasn't redeployed after adding `dashboard-api.gs` (Manage deployments → edit → New version), or its access isn't "Anyone". |
 | Timestamp outside the allowed window | The server's clock is off by more than 5 minutes. |
 | Couldn't reach Apps Script | Check `GMAIL_SCRIPT_URL` ends in `/exec`. |
+| Gmail's daily limit is used up ("Service invoked too many times for one day: gmail") | Apps Script gives a personal Google account 20,000 Gmail reads a day across all of its scripts, and frees them up within 24 hours. The dashboard checks Gmail every 10 minutes and only while its tab is visible, the server caches those numbers for 5 minutes (the live inbox for 2), and after a quota error it stops background calls for 30 minutes and shows the last counts. The script reads remembered highlights in one batch, not one read each. If it still happens, look for other scripts on the account that read Gmail (script.google.com → My Projects → Triggers). |
 | A new feature says "Can't reach the server" while the rest of the dashboard works | The Surface is still running the previous version, so the new route 404s and the browser reports the failed CORS preflight as unreachable. Check the run-server window for a failed auto-deploy pull (local changes or a diverged branch), or run `git pull` there and restart run-server.ps1. |
 
 ## Tests

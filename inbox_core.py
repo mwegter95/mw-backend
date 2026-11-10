@@ -155,6 +155,8 @@ class ScriptClient:
         if not isinstance(data, dict) or not data.get("ok"):
             err = (data or {}).get("error") if isinstance(data, dict) else None
             code = (data or {}).get("code", "error") if isinstance(data, dict) else "error"
+            if code == "quota" or is_quota_error(err):
+                raise ScriptError(QUOTA_MESSAGE, "quota")
             raise ScriptError(_explain(err or "Apps Script returned an error", code), code)
         return data
 
@@ -164,6 +166,17 @@ _AUTH_HINTS = {
                      "setupDashboard() in Apps Script and copy its GMAIL_SCRIPT_SECRET line into .env again.",
     "Timestamp outside": " The server's clock may be off.",
 }
+
+
+QUOTA_MESSAGE = ("Gmail's daily limit for Apps Script is used up. Google allows a personal account 20,000 Gmail reads "
+                 "a day across all of its scripts, and frees them up within 24 hours. Until then the dashboard shows "
+                 "what it already has.")
+
+
+def is_quota_error(err) -> bool:
+    """Apps Script's "Service invoked too many times for one day: gmail." and its kin."""
+    text = str(err or "").lower()
+    return "too many times" in text or "quota" in text
 
 
 def _explain(err: str, code: str) -> str:

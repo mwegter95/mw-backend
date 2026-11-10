@@ -243,6 +243,7 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(ib, "_secret_cache", None)
     monkeypatch.setattr(ib, "_tables_ready", False)
     monkeypatch.setattr(ib, "_cache", {})
+    monkeypatch.setattr(ib, "_quota_until", 0.0)
     monkeypatch.setattr(ib, "get_script_client", lambda: fake)
     monkeypatch.setattr(ib, "spawn", lambda fn, *a: fn(*a))
     flask_app = Flask(__name__)
@@ -644,6 +645,33 @@ def test_google_401_explains_the_access_setting():
     with pytest.raises(core.ScriptError) as err:
         core.ScriptClient(GOOD_URL, "s", session=_Session(404)).call("ping")
     assert "can't find that web app" in str(err.value)
+
+
+def test_gmail_quota_errors_are_named():
+    body = json.dumps({"ok": False, "code": "error", "error": "Service invoked too many times for one day: gmail."})
+    with pytest.raises(core.ScriptError) as err:
+        core.ScriptClient(GOOD_URL, "s", session=_Session(200, body)).call("stats")
+    assert err.value.code == "quota" and "20,000" in str(err.value)
+
+
+def test_after_a_quota_error_background_refreshes_wait_and_show_what_they_have(client, app, monkeypatch):
+    first = client.get("/inbox/status").get_json()
+    client.get("/inbox/live")
+    app.fake.fail = core.ScriptError(core.QUOTA_MESSAGE, "quota")
+    r = client.get("/inbox/status?refresh=1")
+    assert r.status_code == 424 and r.get_json()["code"] == "quota"
+    asked = len(app.fake.calls)
+    monkeypatch.setattr(ib, "STATUS_CACHE_SECONDS", 0)  # both caches have expired
+    monkeypatch.setattr(ib, "LIVE_CACHE_SECONDS", 0)
+    held = client.get("/inbox/status").get_json()
+    assert held["quota"] is True and held["waiting"] == first["waiting"] and "20,000" in held["error"]
+    assert client.get("/inbox/live").status_code == 200
+    assert len(app.fake.calls) == asked, "no Apps Script calls while backing off"
+    app.fake.fail = None
+    fresh = client.get("/inbox/status?refresh=1").get_json()
+    assert "quota" not in fresh, "Try again still asks Gmail"
+    client.get("/inbox/status")
+    assert len(app.fake.calls) == asked + 2, "and a success ends the backoff"
 
 
 def test_url_hint_hides_most_of_the_id():

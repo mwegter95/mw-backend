@@ -95,8 +95,11 @@ SORT_GAP_SECONDS = 600          # imported history: rows further apart than this
 MAX_SORT_KEYS = 50              # sorts one /messages call can filter by
 BODY_CACHE_FRESH_SECONDS = 1800  # re-fetch a cached thread after 30 minutes
 BODY_CACHE_KEEP_DAYS = 30
-LIVE_CACHE_SECONDS = 45
-STATUS_CACHE_SECONDS = 60
+# Every Apps Script call spends Gmail reads from a 20,000-a-day allowance shared by all of Michael's
+# scripts, so the background numbers are cached generously; the Refresh button skips the cache.
+LIVE_CACHE_SECONDS = 120
+STATUS_CACHE_SECONDS = 300
+QUOTA_BACKOFF_SECONDS = 1800    # after Gmail says the day's quota is used up, stop background calls this long
 STALE_BATCH_MINUTES = 20        # a batch "running" longer than this died with the process
 MAX_IDS_PER_ACTION = 100
 PREFETCH_BODIES = 12            # bodies fetched ahead after a batch (highlights first)
@@ -358,9 +361,33 @@ def require_owner(f):
 UPSTREAM_FAILED = 424
 
 
+_quota_until = 0.0   # time.time() before which background calls don't go to Apps Script
+
+
+def _quota_clear():
+    global _quota_until
+    _quota_until = 0.0
+
+
+def _quota_backoff() -> bool:
+    """True while Gmail's quota was recently exhausted: background refreshes wait instead of failing again."""
+    return time.time() < _quota_until
+
+
 def _script_error_response(e: ScriptError):
+    global _quota_until
+    if e.code == "quota":
+        _quota_until = time.time() + QUOTA_BACKOFF_SECONDS
     status = 404 if e.code == "not_found" else UPSTREAM_FAILED
     return jsonify({"error": str(e), "code": e.code}), status
+
+
+def _quota_held(key: str):
+    """During a quota backoff: the last copy of `key` however old, marked, or a 424 without calling Gmail."""
+    hit = _cached(key, float("inf"))
+    if hit is not None:
+        return {**hit, "quota": True, "error": core.QUOTA_MESSAGE}
+    return None
 
 
 # ─── Settings ─────────────────────────────────────────────────────────────────
@@ -780,16 +807,22 @@ def summary():
 @inbox_bp.get("/status")
 @require_owner
 def gmail_status():
-    """Live counts from Gmail (one Apps Script call, cached a minute)."""
+    """Live counts from Gmail (one Apps Script call, cached five minutes)."""
     if request.args.get("refresh") != "1":
         hit = _cached("status", STATUS_CACHE_SECONDS)
         if hit:
             return jsonify(hit)
+        if _quota_backoff():
+            held = _quota_held("status")
+            if held:
+                return jsonify(held)
+            return jsonify({"error": core.QUOTA_MESSAGE, "code": "quota"}), UPSTREAM_FAILED
     settings = load_settings()
     try:
         data = get_script_client().call("stats", query=settings["query"] or None, timeout=60)
     except ScriptError as e:
         return _script_error_response(e)
+    _quota_clear()
     out = {"inbox_unread": data.get("inboxUnread"), "waiting": data.get("waiting"),
            "waiting_capped": bool(data.get("waitingCapped")), "query": data.get("query"), "checked_at": _iso()}
     return jsonify(_remember("status", out))
@@ -802,9 +835,14 @@ def live_inbox():
     limit = max(1, min(100, _int(request.args.get("limit"), 50)))
     key = f"live:{limit}"
     data = None if request.args.get("refresh") == "1" else _cached(key, LIVE_CACHE_SECONDS)
+    if data is None and request.args.get("refresh") != "1" and _quota_backoff():
+        data = _cached(key, float("inf"))
+        if data is None:
+            return jsonify({"error": core.QUOTA_MESSAGE, "code": "quota"}), UPSTREAM_FAILED
     if data is None:
         try:
             data = _remember(key, get_script_client().call("inbox", limit=limit, timeout=90))
+            _quota_clear()
         except ScriptError as e:
             return _script_error_response(e)
     items = data.get("items") or []
