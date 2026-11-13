@@ -100,6 +100,7 @@ BODY_CACHE_KEEP_DAYS = 30
 LIVE_CACHE_SECONDS = 120
 STATUS_CACHE_SECONDS = 300
 QUOTA_BACKOFF_SECONDS = 1800    # after Gmail says the day's quota is used up, stop background calls this long
+SYNC_DAYS = 45                  # Gmail's read/inbox state is matched for sorted mail this recent
 STALE_BATCH_MINUTES = 20        # a batch "running" longer than this died with the process
 MAX_IDS_PER_ACTION = 100
 PREFETCH_BODIES = 12            # bodies fetched ahead after a batch (highlights first)
@@ -819,13 +820,58 @@ def gmail_status():
             return jsonify({"error": core.QUOTA_MESSAGE, "code": "quota"}), UPSTREAM_FAILED
     settings = load_settings()
     try:
-        data = get_script_client().call("stats", query=settings["query"] or None, timeout=60)
+        data = get_script_client().call("stats", query=settings["query"] or None, sync={"days": SYNC_DAYS},
+                                        timeout=60)
     except ScriptError as e:
         return _script_error_response(e)
     _quota_clear()
+    changed = 0
+    if isinstance(data.get("sync"), dict):  # an older script doesn't send it
+        conn = _db()
+        try:
+            changed = sync_from_gmail(conn, data["sync"])
+            conn.commit()
+        finally:
+            conn.close()
+    previous = _cached("status", float("inf")) or {}
     out = {"inbox_unread": data.get("inboxUnread"), "waiting": data.get("waiting"),
-           "waiting_capped": bool(data.get("waitingCapped")), "query": data.get("query"), "checked_at": _iso()}
+           "waiting_capped": bool(data.get("waitingCapped")), "query": data.get("query"), "checked_at": _iso(),
+           # when Gmail last changed something on screen: the page reloads its list when this moves
+           "changed_at": _iso() if changed else previous.get("changed_at"), "synced": changed}
     return jsonify(_remember("status", out))
+
+
+def sync_from_gmail(conn, state: dict) -> int:
+    """Match sorted mail from the last few weeks to Gmail: read there, archived there, or marked unread
+    there. `state` is the script's gmailState_: ids of recent threads in the inbox and of recent unread
+    ones. A thread missing from a list that wasn't cut short has left it. Returns how many changed."""
+    days = max(2, min(90, _int(state.get("days"), SYNC_DAYS)))
+    inbox, unread = set(state.get("inbox") or []), set(state.get("unread") or [])
+    inbox_all, unread_all = not state.get("inboxCapped"), not state.get("unreadCapped")
+    # A day's margin: Gmail's newer_than counts the thread's newest message, which is at least this new.
+    cutoff = _now() - timedelta(days=days - 1)
+    now = _iso()
+    changed = 0
+    for r in conn.execute("SELECT thread_id, email_date, in_inbox, gmail_unread, read_at FROM inbox_messages "
+                          "WHERE trashed=0 AND sorted_at IS NOT NULL AND sorted_at >= ?",
+                          (_iso(cutoff - timedelta(days=30)),)).fetchall():
+        when = _parse_iso(r["email_date"])
+        if not when or when < cutoff:
+            continue
+        tid = r["thread_id"]
+        in_inbox = 1 if tid in inbox else (0 if inbox_all else r["in_inbox"])
+        g_unread = 1 if tid in unread else (0 if unread_all else r["gmail_unread"])
+        read_at = r["read_at"]
+        if r["gmail_unread"] and not g_unread and not read_at:
+            read_at = now                       # read in Gmail
+            _event(conn, "read", tid, once_per_day=True)
+        elif g_unread and not r["gmail_unread"] and read_at:
+            read_at = None                      # marked unread in Gmail, or a reply arrived
+        if (in_inbox, g_unread, read_at) != (r["in_inbox"], r["gmail_unread"], r["read_at"]):
+            conn.execute("UPDATE inbox_messages SET in_inbox=?, gmail_unread=?, read_at=?, updated_at=? "
+                         "WHERE thread_id=?", (in_inbox, g_unread, read_at, now, tid))
+            changed += 1
+    return changed
 
 
 @inbox_bp.get("/live")
@@ -982,6 +1028,8 @@ def actions():
             f"SELECT * FROM inbox_messages WHERE thread_id IN ({_marks(ids)})", ids)}
     finally:
         conn.close()
+    if action == "read":
+        return _read(ids, rows)
 
     # Only call Gmail when it would change something there.
     gmail_ids = ids
@@ -1052,6 +1100,45 @@ def actions():
         conn.close()
     _forget("live:")
     return jsonify({"action": action, "updated": updated, "failed": failed})
+
+
+def _read(ids: list[str], rows: dict):
+    """Reading always counts, so it's saved before Gmail is asked to mark the thread read (an Apps Script
+    call takes seconds): a list loaded in the meantime, in any view, already shows it read. Gmail's own
+    state (gmail_unread) only changes once Gmail has done it."""
+    now = _iso()
+    conn = _db()
+    try:
+        for tid in ids:
+            if tid in rows:
+                conn.execute("UPDATE inbox_messages SET read_at=COALESCE(read_at, ?), updated_at=? WHERE thread_id=?",
+                             (now, now, tid))
+                _event(conn, "read", tid, once_per_day=True)
+        conn.commit()
+    finally:
+        conn.close()
+    gmail_ids = [i for i in ids if i not in rows or rows[i]["gmail_unread"]]
+    failed, done = {}, []
+    if gmail_ids:
+        try:
+            res = get_script_client().call("modify", ids=gmail_ids, action="read", labels=[], timeout=90)
+            failed = {r["id"]: r.get("error", "failed") for r in res.get("results", []) if not r.get("ok")}
+            done = [i for i in gmail_ids if i not in failed]
+        except ScriptError as e:
+            if e.code == "quota":
+                _script_error_response(e)  # start the quota backoff
+            log.info("[inbox] read saved, but Gmail wasn't told: %s", e)
+    conn = _db()
+    try:
+        for tid in done:
+            conn.execute("UPDATE inbox_messages SET gmail_unread=0, updated_at=? WHERE thread_id=?", (_iso(), tid))
+        conn.commit()
+        updated = [_msg_dict(r) for r in conn.execute(
+            f"SELECT * FROM inbox_messages WHERE thread_id IN ({_marks(ids)})", ids)]
+    finally:
+        conn.close()
+    _forget("live:")
+    return jsonify({"action": "read", "updated": updated, "failed": failed})
 
 
 # ─── Settings & labels ────────────────────────────────────────────────────────

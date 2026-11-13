@@ -59,7 +59,8 @@ Triage marks most mail read in Gmail, so Gmail's read state can't tell whether y
 
 - **Highlights stay unread.** An important or personal email that triage keeps in the inbox is labeled but left unread in Gmail, so it stays bold until you open it here or mark it read (both mark it read in Gmail too). Archived highlights and everything else are marked read as before. The server decides this at the moment a batch is applied (after any review edits) and sends an explicit `keep_unread` for every email; Settings → "Keep highlights unread until you open them" turns it off. Sheet batches follow the same rule inside the script.
 - The script remembers those threads and leaves them out of every export and the "waiting" count, so they aren't sorted again. New mail in the thread brings it back to be sorted. Sorted mail you mark unread here is remembered the same way.
-- If you read a kept highlight on your phone, the next live-inbox refresh counts it as read here too.
+- **Gmail and the dashboard stay matched.** Every Gmail counts check (every 10 minutes while the page is visible, and on Refresh) also asks the script which threads from the last 45 days are unread and which are in the inbox: a few searches, no per-thread reads. Sorted mail from that window is then matched. Read in Gmail → read here, and it counts for today. Archived in Gmail → out of the inbox. Marked unread in Gmail, or a reply arrived → unread here again. When that changes anything, the page reloads its list and counts.
+- Opening an email here saves the read before Gmail is asked to mark the thread read, which takes a few seconds. So Highlights, or any other view opened meanwhile, already shows it read. If Gmail can't be told, the read still counts, and the row keeps saying the thread is unread in Gmail.
 - Mark unread clears `read_at` and marks the thread unread in Gmail.
 - A row looks unread only while it's waiting on you: unopened and still in the inbox, a highlight, or unread in Gmail. Mail triage archived and marked read never looks unread, and label counts follow the same rule.
 
@@ -75,7 +76,7 @@ Daily counts come from `inbox_events` by local day: sorted, read (distinct email
 | GET | `/inbox/messages?view=highlights\|recent\|sorted&sort=b12,b3:1729000000-1729000420` | only mail from those sorts, newest sort first (other views ignore `sort`). In Highlights, a chosen sort shows all its highlights, read or old |
 | GET | `/inbox/sorts?view=highlights\|recent\|sorted&limit=&offset=` | the sorts to choose from, newest first: `key`, `at`, `source`, `count`, `in_inbox`, `highlights`, `summary`. A sort is one batch; imported history is split into its separate runs (sort times more than 10 minutes apart). `recent` = the last 7 days; `highlights` = sorts that have any |
 | GET | `/inbox/live?refresh=1` | Gmail's inbox right now, merged with dashboard state (cached 45 s) |
-| GET | `/inbox/status?refresh=1` | inbox unread + waiting to sort (cached 60 s) |
+| GET | `/inbox/status?refresh=1` | inbox unread + waiting to sort, and matches recent mail to Gmail's read and inbox state (cached 5 min). `synced` = rows changed by this check, `changed_at` = when Gmail last changed something |
 | GET | `/inbox/thread/<id>?refresh=1` | full thread, cached 30 min, stale copy if Gmail is unreachable |
 | POST | `/inbox/actions` `{ids, action, labels?}` | read, unread, pin, unpin, archive, inbox, star, unstar, trash, add_labels, remove_labels |
 | GET/PUT | `/inbox/settings` | prompt, people, labels, batch_size, query, review_first, keep_people_in_inbox, keep_highlights_unread, block_images |

@@ -143,8 +143,13 @@ class FakeScript:
             raise self.fail
         if op == "stats":
             unread = sum(1 for t in self.threads.values() if t["inbox"] and t["unread"])
-            return {"ok": True, "inboxUnread": unread, "waiting": len(self._to_sort()), "waitingCapped": False,
-                    "query": "q"}
+            out = {"ok": True, "inboxUnread": unread, "waiting": len(self._to_sort()), "waitingCapped": False,
+                   "query": "q"}
+            if args.get("sync"):  # gmailState_: recent threads in the inbox, and recent unread ones
+                out["sync"] = {"days": args["sync"]["days"], "inboxCapped": False, "unreadCapped": False,
+                               "inbox": [t["id"] for t in self.threads.values() if t["inbox"]],
+                               "unread": [t["id"] for t in self.threads.values() if t["unread"]]}
+            return out
         if op == "export":
             items = self._to_sort()[: args.get("limit", 50)]
             return {"ok": True, "items": [{**t, "body": "Body of " + t["subject"]} for t in items]}
@@ -441,6 +446,62 @@ def test_claude_flow_export_then_paste(client, app):
     assert batch["status"] == "done" and batch["source"] == "claude" and batch["applied"] == 1
     bad = client.post("/inbox/triage/apply", json={"json": "nope"})
     assert bad.status_code == 400 and "valid JSON" in bad.get_json()["error"]
+
+
+def test_reading_is_saved_before_gmail_is_asked(client, app):
+    _sort(client)  # Mom is a highlight kept unread in Gmail
+    seen = {}
+    real = app.fake.call
+
+    def call(op, timeout=60, **args):
+        if op == "modify":  # what a list loaded while Gmail works would show
+            items = client.get("/inbox/messages?view=highlights").get_json()["items"]
+            seen.update({m["id"]: m["read"] for m in items})
+        return real(op, timeout=timeout, **args)
+    app.fake.call = call
+    r = client.post("/inbox/actions", json={"ids": ["t-mom"], "action": "read"}).get_json()
+    assert seen["t-mom"] is True, "already read for any view while Gmail is still being told"
+    assert r["updated"][0]["read"] is True and r["updated"][0]["gmail_unread"] is False
+
+    app.fake.call = real
+    app.fake.fail = core.ScriptError("Couldn't reach Apps Script", "network")
+    r = client.post("/inbox/actions", json={"ids": ["t-dj"], "action": "read"}).get_json()
+    m = r["updated"][0]
+    assert m["read"] is True and m["gmail_unread"] is True, "still unread in Gmail, and the row says so"
+
+
+def test_reads_archives_and_unreads_in_gmail_show_up_here(client, app):
+    _sort(client)
+    fake = app.fake
+    hl = lambda: {m["id"]: m for m in client.get("/inbox/messages?view=highlights").get_json()["items"]}  # noqa: E731
+    assert hl()["t-mom"]["read"] is False and hl()["t-dj"]["in_inbox"] is True
+    status = client.get("/inbox/status?refresh=1").get_json()
+    assert status["synced"] == 0 and status["changed_at"] is None, "nothing changed in Gmail yet"
+
+    fake.threads["t-mom"]["unread"] = False       # read on the phone
+    fake.threads["t-dj"]["inbox"] = False         # archived in Gmail, still unread
+    status = client.get("/inbox/status?refresh=1").get_json()
+    assert status["synced"] == 2 and status["changed_at"]
+    now = hl()
+    assert now["t-mom"]["read"] is True and now["t-mom"]["gmail_unread"] is False
+    assert now["t-dj"]["in_inbox"] is False and now["t-dj"]["read"] is False
+    assert client.get("/inbox/summary").get_json()["today"]["read"] == 1, "reading in Gmail counts"
+    assert client.get("/inbox/status").get_json()["changed_at"] == status["changed_at"], "cached, same mark"
+
+    fake.threads["t-mom"]["unread"] = True        # marked unread in Gmail (or a reply came)
+    client.get("/inbox/status?refresh=1")
+    assert hl()["t-mom"]["read"] is False
+
+    # A list Gmail cut short says nothing about what's missing from it.
+    real = fake.call
+
+    def capped(op, timeout=60, **args):
+        out = real(op, timeout=timeout, **args)
+        if op == "stats":
+            out["sync"].update(inbox=[], unread=[], inboxCapped=True, unreadCapped=True)
+        return out
+    fake.call = capped
+    assert client.get("/inbox/status?refresh=1").get_json()["synced"] == 0
 
 
 def test_reading_pinning_and_unread_sync_with_gmail(client, app):
