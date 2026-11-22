@@ -38,6 +38,7 @@ import bcrypt
 import jwt
 import time
 import gh_models
+import gallery_sharing as gs
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 # ─── Paths & config ──────────────────────────────────────────────────────────
@@ -602,6 +603,7 @@ def close_db(exc):
 def init_db():
     conn = sqlite3.connect(str(DB_PATH))
     conn.executescript(SCHEMA)
+    conn.executescript(gs.SCHEMA)   # Stage sharing (gallery_shares)
     # Migrate: add paint_layer_ids column to gallery_layouts if it doesn't exist yet
     try:
         conn.execute("ALTER TABLE gallery_layouts ADD COLUMN paint_layer_ids TEXT")
@@ -682,6 +684,70 @@ def require_auth(f):
         g.device_token = device
         return f(*args, **kwargs)
     return wrapper
+
+# ─── Stage sharing: access helpers ──────────────────────────────────────────
+# Every gallery route that names a wall or room resolves it through these, so a
+# collaborator's reads and writes land on the owner's rows (see gallery_sharing).
+
+def _gallery_email():
+    return gs.caller_email(getattr(g, "current_user", None))
+
+
+def _wall_acc(wall_id):
+    return gs.wall_access(get_db(), wall_id, g.owner_type, g.owner_id, _gallery_email())
+
+
+def _room_acc(room_id):
+    return gs.room_access(get_db(), room_id, g.owner_type, g.owner_id, _gallery_email())
+
+
+def _share_denied(msg="You don't have permission to change this"):
+    return jsonify({"error": msg, "code": "share_forbidden"}), 403
+
+
+def _wall_target(wall_id, need="edit"):
+    """((owner_type, owner_id), None) whose rows a wall's layouts/paint live under,
+    or ((None, None), error_response).
+
+    Unknown walls keep the old behaviour (the caller's own rows) so a wall that
+    hasn't been PUT yet can still get layouts.
+    """
+    acc = _wall_acc(wall_id)
+    if acc.missing:
+        return (g.owner_type, g.owner_id), None
+    if not acc.ok or (need == "edit" and not acc.can_edit):
+        return (None, None), _share_denied()
+    return (acc.owner_type, acc.owner_id), None
+
+
+def _room_guard(room_id, need):
+    """None when the caller may use this room's files, else an error response.
+
+    A room with no row yet (a scan still uploading) is allowed, as before.
+    """
+    acc = _room_acc(room_id)
+    if acc.missing:
+        return None
+    if not acc.ok or (need == "edit" and not acc.can_edit):
+        return _share_denied() if need == "edit" else (jsonify({"error": "Not found"}), 404)
+    return None
+
+
+def _room_summary(room_id, d):
+    """Compact listing entry for a space (full data is fetched on open)."""
+    pc = (d.get("roomScan") or {}).get("pointCloud") or {}
+    out = {
+        "id":           room_id,
+        "name":         d.get("name", ""),
+        "roomType":     "space",
+        "updatedAt":    d.get("updatedAt"),
+        "hasScan":      bool(pc.get("url")),
+        "surfaceCount": len(d.get("surfaces") or {}),
+        "_summary":     True,
+    }
+    if gs.SHARE_KEY in d:
+        out[gs.SHARE_KEY] = d[gs.SHARE_KEY]
+    return out
 
 # ─── Auth routes ─────────────────────────────────────────────────────────────
 
@@ -772,6 +838,18 @@ def _claim_device(db, user_id, device_token):
             "WHERE owner_type='device' AND owner_id=?",
             (user_id, device_token)
         )
+    # Spaces and paint layers were missing from this list, so a space built
+    # before signing in stayed with the device and vanished after login (and
+    # couldn't be shared). OR IGNORE skips a paint layer the account already has.
+    db.execute(
+        "UPDATE gallery_rooms SET owner_type='user', owner_id=? WHERE owner_type='device' AND owner_id=?",
+        (user_id, device_token)
+    )
+    db.execute(
+        "UPDATE OR IGNORE gallery_paint_layers SET owner_type='user', owner_id=? "
+        "WHERE owner_type='device' AND owner_id=?",
+        (user_id, device_token)
+    )
     db.commit()
 
 def _user_dict(u):
@@ -923,34 +1001,69 @@ def gallery_state():
         if d.get("roomType") == "space":
             # Strip surfaces — they hold per-surface warp data + placed pieces
             # and can be hundreds of KB per room.  Frontend lazy-loads on open.
-            pc = (d.get("roomScan") or {}).get("pointCloud") or {}
-            rooms[r["id"]] = {
-                "id":          r["id"],
-                "name":        d.get("name", ""),
-                "roomType":    "space",
-                "updatedAt":   d.get("updatedAt"),
-                "hasScan":     bool(pc.get("url")),
-                "surfaceCount": len(d.get("surfaces") or {}),
-                "_summary":    True,
-            }
+            rooms[r["id"]] = _room_summary(r["id"], d)
         else:
             rooms[r["id"]] = d  # 3D rooms are small — return full data
 
-    return jsonify({"walls": walls, "layouts": layouts, "library": library, "paintLayers": paint_layers, "rooms": rooms})
+    # Stage sharing: add what other accounts have shared with this one. Every
+    # shared wall/room carries `_share` ({role, ownerName, ...}). IDs are global,
+    # so shared items can't collide with the caller's own.
+    shared_with_me, share_counts = [], {}
+    user = g.current_user
+    if user:
+        shared = gs.shared_with_me(db, user)
+        shared_with_me = shared["sharedWithMe"]
+        share_counts = gs.share_counts(db, user["id"])
+        for wid, wd in shared["walls"].items():
+            walls.setdefault(wid, wd)
+        for wid, wl in shared["layouts"].items():
+            layouts.setdefault(wid, wl)
+        for wid, pl in shared["paintLayers"].items():
+            paint_layers.setdefault(wid, pl)
+        for rid, rd in shared["rooms"].items():
+            if rid in rooms:
+                continue
+            rooms[rid] = _room_summary(rid, rd) if rd.get("roomType") == "space" else rd
+
+    return jsonify({"walls": walls, "layouts": layouts, "library": library, "paintLayers": paint_layers,
+                    "rooms": rooms, "sharedWithMe": shared_with_me, "shareCounts": share_counts})
 
 # ─── Gallery: walls ───────────────────────────────────────────────────────────
 
 @app.put("/api/walls/<wall_id>")
 @require_owner
 def gallery_put_wall(wall_id):
-    db  = get_db()
-    now = utc_now_iso_legacy()
-    db.execute(
-        "INSERT INTO gallery_walls (id, owner_type, owner_id, data, updated_at) VALUES (?,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET owner_type=excluded.owner_type, owner_id=excluded.owner_id, "
-        "data=excluded.data, updated_at=excluded.updated_at",
-        (wall_id, g.owner_type, g.owner_id, json.dumps(request.get_json()), now)
-    )
+    db   = get_db()
+    now  = utc_now_iso_legacy()
+    data = gs.strip_share_keys(request.get_json(silent=True) or {})
+    acc  = _wall_acc(wall_id)
+    if acc.missing:
+        # New wall. If it belongs to a space the caller can edit but doesn't own
+        # (a collaborator adding a wall), file it under the space's owner so
+        # everyone in the space sees it.
+        ot, oi = g.owner_type, g.owner_id
+        if data.get("roomId"):
+            racc = _room_acc(data["roomId"])
+            if racc.can_edit:
+                ot, oi = racc.owner_type, racc.owner_id
+        # Owner columns are never rewritten on conflict: a PUT used to hand an
+        # existing wall to whoever sent it.
+        db.execute(
+            "INSERT INTO gallery_walls (id, owner_type, owner_id, data, updated_at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            (wall_id, ot, oi, json.dumps(data), now)
+        )
+    elif not acc.can_edit:
+        return _share_denied()
+    else:
+        if not acc.is_owner:
+            # Collaborators can't move a shared wall to another space.
+            if acc.data.get("roomId"):
+                data["roomId"] = acc.data["roomId"]
+            else:
+                data.pop("roomId", None)
+        db.execute("UPDATE gallery_walls SET data=?, updated_at=? WHERE id=?",
+                   (json.dumps(data), now, wall_id))
     db.commit()
     return jsonify({"ok": True})
 
@@ -958,13 +1071,25 @@ def gallery_put_wall(wall_id):
 @app.delete("/api/walls/<wall_id>")
 @require_owner
 def gallery_delete_wall(wall_id):
-    db = get_db()
+    db  = get_db()
+    acc = _wall_acc(wall_id)
+    ot, oi = g.owner_type, g.owner_id
+    if acc.ok:
+        # Owners can delete; editors can delete a wall inside a shared space.
+        # A wall shared on its own is the shared thing itself: recipients leave
+        # the share instead (DELETE /api/shares/<id>).
+        if not (acc.is_owner or (acc.can_edit and acc.via == "room")):
+            return _share_denied("Only the owner can delete this wall")
+        ot, oi = acc.owner_type, acc.owner_id
+    elif not acc.missing:
+        return _share_denied()
     db.execute("DELETE FROM gallery_walls WHERE id=? AND owner_type=? AND owner_id=?",
-               (wall_id, g.owner_type, g.owner_id))
+               (wall_id, ot, oi))
     db.execute("DELETE FROM gallery_layouts WHERE wall_id=? AND owner_type=? AND owner_id=?",
-               (wall_id, g.owner_type, g.owner_id))
+               (wall_id, ot, oi))
     db.execute("DELETE FROM gallery_paint_layers WHERE wall_id=? AND owner_type=? AND owner_id=?",
-               (wall_id, g.owner_type, g.owner_id))
+               (wall_id, ot, oi))
+    gs.delete_resource_shares(db, "wall", wall_id)
     db.commit()
     # Remove wall image file
     for ext in ["jpg", "jpeg", "png", "webp"]:
@@ -977,6 +1102,11 @@ def gallery_delete_wall(wall_id):
 @app.post("/api/walls/<wall_id>/image")
 @require_owner
 def gallery_wall_image(wall_id):
+    # Erase results upload as "<wallId>_inpaint"; check access on the wall itself.
+    base_id = wall_id[:-len("_inpaint")] if wall_id.endswith("_inpaint") else wall_id
+    _, denied = _wall_target(base_id, "edit")
+    if denied:
+        return denied
     data_url = (request.get_json(silent=True) or {}).get("dataUrl", "")
     buf, ext = _decode_data_url(data_url)
     if buf is None:
@@ -1000,11 +1130,14 @@ def gallery_put_layout(wall_id, name):
     paint_layer_ids = body.get("paintLayerIds", [])
     now             = utc_now_iso_legacy()
     db              = get_db()
+    (ot, oi), denied = _wall_target(wall_id, "edit")
+    if denied:
+        return denied
     db.execute(
         "INSERT INTO gallery_layouts (wall_id, owner_type, owner_id, name, pieces, paint_layer_ids, updated_at) VALUES (?,?,?,?,?,?,?) "
         "ON CONFLICT(wall_id, owner_type, owner_id, name) DO UPDATE SET "
         "pieces=excluded.pieces, paint_layer_ids=excluded.paint_layer_ids, updated_at=excluded.updated_at",
-        (wall_id, g.owner_type, g.owner_id, name, json.dumps(pieces), json.dumps(paint_layer_ids), now)
+        (wall_id, ot, oi, name, json.dumps(pieces), json.dumps(paint_layer_ids), now)
     )
     db.commit()
     return jsonify({"ok": True})
@@ -1014,9 +1147,12 @@ def gallery_put_layout(wall_id, name):
 @require_owner
 def gallery_delete_layout(wall_id, name):
     db = get_db()
+    (ot, oi), denied = _wall_target(wall_id, "edit")
+    if denied:
+        return denied
     db.execute(
         "DELETE FROM gallery_layouts WHERE wall_id=? AND owner_type=? AND owner_id=? AND name=?",
-        (wall_id, g.owner_type, g.owner_id, name)
+        (wall_id, ot, oi, name)
     )
     db.commit()
     return jsonify({"ok": True})
@@ -1029,11 +1165,14 @@ def gallery_put_paint_layer(wall_id, layer_id):
     data = request.get_json(silent=True) or {}
     now  = utc_now_iso_legacy()
     db   = get_db()
+    (ot, oi), denied = _wall_target(wall_id, "edit")
+    if denied:
+        return denied
     db.execute(
         "INSERT INTO gallery_paint_layers (wall_id, layer_id, owner_type, owner_id, data, updated_at) "
         "VALUES (?,?,?,?,?,?) "
         "ON CONFLICT(wall_id, layer_id, owner_type, owner_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
-        (wall_id, layer_id, g.owner_type, g.owner_id, json.dumps(data), now)
+        (wall_id, layer_id, ot, oi, json.dumps(data), now)
     )
     db.commit()
     return jsonify({"ok": True})
@@ -1043,9 +1182,12 @@ def gallery_put_paint_layer(wall_id, layer_id):
 @require_owner
 def gallery_delete_paint_layer(wall_id, layer_id):
     db = get_db()
+    (ot, oi), denied = _wall_target(wall_id, "edit")
+    if denied:
+        return denied
     db.execute(
         "DELETE FROM gallery_paint_layers WHERE wall_id=? AND layer_id=? AND owner_type=? AND owner_id=?",
-        (wall_id, layer_id, g.owner_type, g.owner_id)
+        (wall_id, layer_id, ot, oi)
     )
     db.commit()
     return jsonify({"ok": True})
@@ -1069,6 +1211,9 @@ def gallery_list_rooms():
             if surface.get("warpedImageUrl") and surface["warpedImageUrl"].startswith("/"):
                 surface["warpedImageUrl"] = surface["warpedImageUrl"]  # kept relative; frontend prepends BASE
         rooms[r["id"]] = room_data
+    if g.current_user:
+        for rid, rd in gs.shared_with_me(db, g.current_user, mark_seen=False)["rooms"].items():
+            rooms.setdefault(rid, rd)
     return jsonify({"rooms": rooms})
 
 
@@ -1076,14 +1221,13 @@ def gallery_list_rooms():
 @require_owner
 def gallery_get_room(room_id):
     """Return full room JSON for a single room (lazy-loaded by the frontend)."""
-    db = get_db()
-    row = db.execute(
-        "SELECT data FROM gallery_rooms WHERE id=? AND owner_type=? AND owner_id=?",
-        (room_id, g.owner_type, g.owner_id)
-    ).fetchone()
-    if not row:
+    acc = _room_acc(room_id)
+    if not acc.ok:
         return jsonify({"error": "Not found"}), 404
-    return jsonify(json.loads(row["data"]))
+    data = acc.data
+    if not acc.is_owner:
+        data = {**data, gs.SHARE_KEY: gs.share_meta(get_db(), acc, "room", room_id)}
+    return jsonify(data)
 
 
 @app.put("/api/rooms/<room_id>")
@@ -1098,12 +1242,21 @@ def gallery_put_room(room_id):
         for s in data["surfaces"].values():
             if isinstance(s.get("warpedImageUrl"), str) and s["warpedImageUrl"].startswith("data:"):
                 s["warpedImageUrl"] = None
-    db.execute(
-        "INSERT INTO gallery_rooms (id, owner_type, owner_id, data, updated_at) VALUES (?,?,?,?,?) "
-        "ON CONFLICT(id) DO UPDATE SET owner_type=excluded.owner_type, owner_id=excluded.owner_id, "
-        "data=excluded.data, updated_at=excluded.updated_at",
-        (room_id, g.owner_type, g.owner_id, json.dumps(data), now)
-    )
+    gs.strip_share_keys(data)
+    acc = _room_acc(room_id)
+    if acc.missing:
+        # Owner columns are never rewritten on conflict (a PUT used to hand an
+        # existing room to whoever sent it).
+        db.execute(
+            "INSERT INTO gallery_rooms (id, owner_type, owner_id, data, updated_at) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+            (room_id, g.owner_type, g.owner_id, json.dumps(data), now)
+        )
+    elif not acc.can_edit:
+        return _share_denied()
+    else:
+        db.execute("UPDATE gallery_rooms SET data=?, updated_at=? WHERE id=?",
+                   (json.dumps(data), now, room_id))
     db.commit()
     return jsonify({"ok": True})
 
@@ -1113,6 +1266,9 @@ def gallery_put_room(room_id):
 def gallery_upload_pointcloud(room_id):
     """Accept raw Float32 binary point cloud, store encrypted, return URL.
     Client sends Content-Type: application/octet-stream with the raw bytes."""
+    denied = _room_guard(room_id, "edit")
+    if denied:
+        return denied
     buf = request.data
     log.debug("[pc-upload] %s  raw bytes received: %d", room_id, len(buf) if buf else 0)
     if not buf:
@@ -1133,6 +1289,9 @@ def gallery_upload_pointcloud(room_id):
 @require_owner
 def gallery_upload_pointcloud_chunk(room_id):
     """Accept chunked binary uploads and assemble server-side before encrypting."""
+    denied = _room_guard(room_id, "edit")
+    if denied:
+        return denied
     buf = request.data
     if not buf:
         return jsonify({"error": "No data"}), 400
@@ -1218,6 +1377,9 @@ def gallery_upload_pointcloud_stream_chunk(room_id):
       X-Upload-Id
       X-Chunk-Index (0-based, must be in-order)
     """
+    denied = _room_guard(room_id, "edit")
+    if denied:
+        return denied
     buf = request.data
     log.debug("[stream-chunk] %s  idx=%s  bytes=%d",
               room_id,
@@ -1282,6 +1444,9 @@ def gallery_upload_pointcloud_stream_chunk(room_id):
 @require_owner
 def gallery_upload_pointcloud_stream_finalize(room_id):
     """Finalize a live stream upload, encrypt assembled point cloud, mark ready."""
+    denied = _room_guard(room_id, "edit")
+    if denied:
+        return denied
     upload_id = (request.headers.get("X-Upload-Id") or "").strip()
     log.debug("[stream-finalize] %s  upload_id=%s", room_id, upload_id or "<missing>")
     if not upload_id:
@@ -1335,6 +1500,9 @@ def gallery_download_pointcloud(room_id):
     Optional query param: ?maxPoints=N  — subsample to at most N points so
     the browser gets a manageable file (e.g. 3 000 000 → ~24 MB raw → ~15 MB gz).
     """
+    denied = _room_guard(room_id, "view")
+    if denied:
+        return denied
     pc_path = UPLOADS_DIR / "walls" / f"{room_id}_pointcloud.bin"
     if not pc_path.exists():
         return jsonify({"error": "Point cloud not found"}), 404
@@ -1386,6 +1554,9 @@ def gallery_upload_snapshots(room_id):
       { snapshots: [{ jpeg: "<base64>", c2w: [16 floats], K: [9 floats],
                       fw: <full_width>, fh: <full_height> }, ...] }
     """
+    denied = _room_guard(room_id, "edit")
+    if denied:
+        return denied
     data  = request.get_json(silent=True) or {}
     snaps = data.get("snapshots") or []
 
@@ -1472,6 +1643,9 @@ def gallery_upload_snapshot(room_id, snap_idx):
     Body JSON:
       { snapshot: { jpeg: "<base64>", c2w: [16], K: [9], fw: N, fh: N } }
     """
+    denied = _room_guard(room_id, "edit")
+    if denied:
+        return denied
     data = request.get_json(silent=True) or {}
     snap = data.get("snapshot") or {}
     if not snap:
@@ -1488,6 +1662,9 @@ def gallery_upload_snapshot(room_id, snap_idx):
 @require_owner
 def gallery_get_snapshots(room_id):
     """Return snapshot metadata (URL + camera matrices) for projective texturing."""
+    denied = _room_guard(room_id, "view")
+    if denied:
+        return denied
     snap_dir  = UPLOADS_DIR / "walls"
     meta_path = snap_dir / f"{room_id}_snaps.json"
     if not meta_path.exists():
@@ -1522,6 +1699,9 @@ def gallery_snapshot_image(room_id, snap_idx):
     Going through /api/ (not /uploads/) ensures Flask-CORS headers are always
     present — nginx typically serves /uploads/ as static files without CORS.
     """
+    denied = _room_guard(room_id, "view")
+    if denied:
+        return denied
     snap_dir  = UPLOADS_DIR / "walls"
     meta_path = snap_dir / f"{room_id}_snaps.json"
     if not meta_path.exists():
@@ -1715,6 +1895,9 @@ def _build_poisson_mesh(room_id: str, pc_path: Path):  # kept for reference — 
 def gallery_get_mesh(room_id):
     """Return mesh build status and URL (if ready).
     Pass ?rebuild=1 to discard the existing mesh and re-run Poisson."""
+    denied = _room_guard(room_id, "edit" if request.args.get("rebuild") == "1" else "view")
+    if denied:
+        return denied
     status_path = UPLOADS_DIR / "walls" / f"{room_id}_mesh.status"
     glb_path    = UPLOADS_DIR / "walls" / f"{room_id}_mesh.glb"
     pc_path     = UPLOADS_DIR / "walls" / f"{room_id}_pointcloud.bin"
@@ -1841,9 +2024,15 @@ def serve_wall_upload(filename):
 @app.delete("/api/rooms/<room_id>")
 @require_owner
 def gallery_delete_room(room_id):
-    db = get_db()
+    db  = get_db()
+    acc = _room_acc(room_id)
+    if acc.ok and not acc.is_owner:
+        return _share_denied("Only the owner can delete this space. Leave it instead.")
+    if not acc.ok and not acc.missing:
+        return _share_denied()
     db.execute("DELETE FROM gallery_rooms WHERE id=? AND owner_type=? AND owner_id=?",
                (room_id, g.owner_type, g.owner_id))
+    gs.delete_resource_shares(db, "room", room_id)
     db.commit()
     # Remove any surface image files for this room
     for face_id in ["north", "south", "east", "west", "floor", "ceiling"]:
@@ -1860,6 +2049,9 @@ def gallery_room_surface_image(room_id, face_id):
     valid_faces = {"north", "south", "east", "west", "floor", "ceiling"}
     if face_id not in valid_faces:
         return jsonify({"error": "Invalid face_id"}), 400
+    denied = _room_guard(room_id, "edit")
+    if denied:
+        return denied
     data_url = (request.get_json(silent=True) or {}).get("dataUrl", "")
     buf, ext = _decode_data_url(data_url)
     if buf is None:
@@ -1941,6 +2133,122 @@ def gallery_put_library_image(lib_id):
     path = UPLOADS_DIR / "library" / f"{lib_id}.{ext}"
     write_encrypted(path, buf)
     return jsonify({"url": f"/uploads/library/{lib_id}.{ext}"})
+
+# ─── Stage sharing API ──────────────────────────────────────────────────────
+# Share a space ("room") or a single wall with another account by email.
+# Logged-in users only. See gallery_sharing.py for what a share covers.
+
+STAGE_APP_URL = os.environ.get("STAGE_APP_URL", "https://michaelwegter.com/apps/gallery-wall")
+
+
+def _share_error(e):
+    return jsonify({"error": str(e), "code": e.code}), e.status
+
+
+def _send_share_email(to_email, owner_name, item_name, item_kind, role):
+    """Best-effort invite email through the same Apps Script webhook as password resets."""
+    import html as _html
+    if not GAS_WEBHOOK_URL:
+        log.info("[shares] GAS_WEBHOOK_URL not set; no invite email to %s", to_email)
+        return
+    access = "view and edit" if role == "edit" else "view"
+    plain = (
+        f"{owner_name} shared the {item_kind} \"{item_name}\" with you on Stage, so you can {access} it.\n\n"
+        f"Open Stage and sign in (or create an account) with this email address: {to_email}\n\n"
+        f"{STAGE_APP_URL}\n\n"
+        f"It will be under Build \u2192 Shared with me."
+    )
+    o, i, u, t = (_html.escape(owner_name), _html.escape(item_name), _html.escape(STAGE_APP_URL), _html.escape(to_email))
+    html_body = f"""
+<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#222">
+  <h2 style="margin-top:0">{o} shared a {item_kind} with you</h2>
+  <p><strong>{i}</strong> is now shared with you on Stage, so you can {access} it.</p>
+  <p>Sign in, or create an account, with <strong>{t}</strong>. It will be under <em>Build &rarr; Shared with me</em>.</p>
+  <p style="margin:28px 0">
+    <a href="{u}" style="background:#C4875A;color:#fff;padding:12px 24px;border-radius:6px;
+       text-decoration:none;font-weight:600;display:inline-block">Open Stage</a>
+  </p>
+  <p style="font-size:11px;color:#999">If you weren't expecting this, you can ignore this email.</p>
+</div>
+"""
+    payload = json.dumps({"to": to_email, "subject": f"{owner_name} shared \"{item_name}\" with you on Stage",
+                          "body": plain, "htmlBody": html_body}).encode()
+    req = _urllib_req.Request(GAS_WEBHOOK_URL, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        _urllib_req.urlopen(req, timeout=10)
+    except Exception as e:
+        log.warning("[shares] invite email to %s failed: %s", to_email, e)
+
+
+@app.get("/api/shares")
+@require_auth
+def gallery_list_shares():
+    """Who a room or wall I own is shared with: ?type=room|wall&id=<id>."""
+    rid = (request.args.get("id") or "").strip()
+    if not rid:
+        return jsonify({"error": "id required", "code": "share_invalid"}), 400
+    try:
+        grants = gs.list_grants(get_db(), request.args.get("type", ""), rid, g.current_user["id"])
+    except gs.ShareError as e:
+        return _share_error(e)
+    return jsonify({"shares": grants})
+
+
+@app.post("/api/shares")
+@require_auth
+def gallery_create_share():
+    """Share with an email, or change that person's role. Body: {type, id, email, role, notify}."""
+    d = request.get_json(silent=True) or {}
+    user = g.current_user
+    try:
+        grant, created, resource = gs.upsert_grant(
+            get_db(), (d.get("type") or "").strip(), (d.get("id") or "").strip(),
+            user, d.get("email"), d.get("role") or "edit",
+        )
+    except gs.ShareError as e:
+        return _share_error(e)
+    emailed = False
+    if created and d.get("notify", True) is not False and GAS_WEBHOOK_URL:
+        kind = "space" if grant["type"] == "room" else "wall"
+        name = resource.get("name") or f"Untitled {kind}"
+        owner_name = user["display_name"] or user["email"].split("@")[0]
+        threading.Thread(target=_send_share_email, args=(grant["email"], owner_name, name, kind, grant["role"]),
+                         daemon=True).start()
+        emailed = True
+    log.info("[shares] user %s %s %s %s -> %s (%s)", user["id"], "shared" if created else "updated",
+             grant["type"], grant["resourceId"], grant["email"], grant["role"])
+    return jsonify({"share": grant, "created": created, "emailed": emailed}), 201 if created else 200
+
+
+@app.patch("/api/shares/<share_id>")
+@require_auth
+def gallery_update_share(share_id):
+    """Owner changes a recipient's role. Body: {role}."""
+    d = request.get_json(silent=True) or {}
+    try:
+        grant = gs.set_role(get_db(), share_id, g.current_user, d.get("role"))
+    except gs.ShareError as e:
+        return _share_error(e)
+    return jsonify({"share": grant})
+
+
+@app.delete("/api/shares/<share_id>")
+@require_auth
+def gallery_delete_share(share_id):
+    """Owner revokes a share, or the recipient leaves it."""
+    try:
+        outcome = gs.remove_grant(get_db(), share_id, g.current_user)
+    except gs.ShareError as e:
+        return _share_error(e)
+    return jsonify({"ok": True, "outcome": outcome})
+
+
+@app.get("/api/shares/incoming")
+@require_auth
+def gallery_incoming_shares():
+    """What other accounts have shared with me (the same list /api/state returns)."""
+    shared = gs.shared_with_me(get_db(), g.current_user, mark_seen=False)
+    return jsonify({"sharedWithMe": shared["sharedWithMe"]})
 
 # ─── Admin: bulk import (migration) ─────────────────────────────────────────
 
