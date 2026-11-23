@@ -18,7 +18,12 @@ Owner only: a valid michaelwegter.com sign-in (checked like Job Scout's, against
 Every call finishes in under ~90 s, inside Cloudflare's 100 s limit — that is why the browser sends
 a handful of emails per call. Up to INBOX_AI_PARALLEL calls (default 4, LM Studio's default "Max
 Concurrent Predictions") run at once, and LM Studio batches them together on the GPU; /health
-reports the number so the browser sends that many. The model writes no per-email summary — the
+reports the number so the browser sends that many. Running calls share one context (LM Studio's
+unified KV cache): when their tokens together pass the loaded context length, llama.cpp aborts every
+one of them with "Context size has been exceeded." So /health also reports the loaded context
+length (from LM Studio's own GET /api/v1/models), the browser sends only as many groups as fit, and
+a context error comes back as code context_full or context_small, so the browser can drop to one
+group at a time and retry. The model writes no per-email summary — the
 dashboard shows each email's own subject and opening text — so each answer is only ids, labels and
 flags. Failures answer 424 (never 502/504: Cloudflare swaps those for a page without CORS headers),
 or 409 when every slot is taken.
@@ -27,6 +32,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from functools import wraps
@@ -141,6 +147,80 @@ class LocalAIError(RuntimeError):
         self.code = code
 
 
+LOAD_CACHE_SECONDS = 10
+_load_cache = {"at": None, "value": None}
+_load_lock = threading.Lock()
+
+
+def _native_base() -> str:
+    """LM Studio's own REST API sits beside the OpenAI-compatible one: http://localhost:1234/v1 → http://localhost:1234."""
+    base = jobs_config.ai_api_base().rstrip("/")
+    return base[:-3] if base.endswith("/v1") else base
+
+
+def _pos_int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+
+def loaded_instance(fresh: bool = False) -> dict | None:
+    """How LM Studio has the configured model loaded, from its GET /api/v1/models (LM Studio 0.4+):
+    {"loaded": bool, "context": tokens or None, "parallel": max concurrent predictions or None}.
+    `context` is the one KV cache every running call shares. None when LM Studio doesn't say
+    (an older version, or not answering)."""
+    now = time.monotonic()
+    with _load_lock:
+        if not fresh and _load_cache["at"] is not None and now - _load_cache["at"] < LOAD_CACHE_SECONDS:
+            return _load_cache["value"]
+    model = jobs_config.ai_model()
+    value = None
+    try:
+        resp = requests.get(f"{_native_base()}/api/v1/models", timeout=3,
+                            headers={"Authorization": f"Bearer {jobs_config.ai_api_key()}"})
+        models = resp.json().get("models") if resp.status_code == 200 else None
+        if isinstance(models, list):
+            value = {"loaded": False, "context": None, "parallel": None}
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                inst = next((i for i in m.get("loaded_instances") or []
+                             if isinstance(i, dict) and model in (i.get("id"), m.get("key"))), None)
+                if inst:
+                    cfg = inst.get("config") or {}
+                    value = {"loaded": True, "context": _pos_int(cfg.get("context_length")),
+                             "parallel": _pos_int(cfg.get("parallel"))}
+                    break
+    except (requests.RequestException, ValueError, AttributeError):
+        value = None
+    with _load_lock:
+        _load_cache.update(at=now, value=value)
+    return value
+
+
+_CONTEXT_FULL = re.compile(r"context size has been exceeded", re.I)
+_CONTEXT_SMALL = re.compile(r"exceeds? the available context|context length|context window|n_ctx", re.I)
+
+
+def _lmstudio_error(resp) -> LocalAIError:
+    """LM Studio's error → a message Michael can act on, with a code the browser can act on."""
+    text = resp.text or ""
+    if _CONTEXT_FULL.search(text):
+        # llama.cpp: the shared KV cache filled up mid-run, and every call running then was aborted.
+        return LocalAIError("LM Studio ran out of context: the calls running together needed more tokens than "
+                            "the model was loaded with. In LM Studio, reload the model with a context length of "
+                            "32768.", "context_full")
+    if _CONTEXT_SMALL.search(text):
+        inst = loaded_instance()
+        size = f" ({inst['context']:,} tokens)" if inst and inst.get("context") else ""
+        return LocalAIError(f"One group of emails is longer than the context LM Studio loaded the model with{size}. "
+                            "In LM Studio, reload the model with a context length of 32768.", "context_small")
+    if "<html" in text.lower():
+        # Express's plain error page: LM Studio failed inside, often while (re)loading the model.
+        detail = " ".join(re.sub(r"<[^>]+>", " ", text).split())[:120]
+        return LocalAIError(f"LM Studio failed inside (HTTP {resp.status_code}: {detail}). It does this while the "
+                            "model is loading or after the model has crashed; check LM Studio.", "lmstudio_failed")
+    return LocalAIError(f"LM Studio answered HTTP {resp.status_code}: {text[:300].strip()}", "lmstudio_error")
+
+
 def complete(messages: list[dict], schema: dict, name: str, max_tokens: int, timeout: float = CALL_TIMEOUT):
     """One structured completion from LM Studio → (dict, model id). Raises LocalAIError."""
     base = jobs_config.ai_api_base().rstrip("/")
@@ -159,8 +239,7 @@ def complete(messages: list[dict], schema: dict, name: str, max_tokens: int, tim
         raise LocalAIError("LM Studio isn't answering on wegter-pc. Open LM Studio and start its server "
                            "(Developer tab, port 1234).", "lmstudio_down")
     if resp.status_code >= 400:
-        detail = resp.text[:300].strip()
-        raise LocalAIError(f"LM Studio answered HTTP {resp.status_code}: {detail}", "lmstudio_error")
+        raise _lmstudio_error(resp)
     try:
         data = resp.json()
     except ValueError:
@@ -184,8 +263,14 @@ def _fail(e: LocalAIError):
 def health():
     ok, models = jobs_ai.health()
     model = jobs_config.ai_model()
+    inst = (loaded_instance(fresh=True) if ok else None) or {}
+    lm_parallel = inst.get("parallel")
     return jsonify({"ok": ok, "model": model, "model_ready": ok and (not models or model in models),
-                    "models": models, "busy": _slots.full, "running": _slots.used, "parallel": _slots.size})
+                    "models": models, "busy": _slots.full, "running": _slots.used,
+                    # calls to send at once: ours, unless LM Studio takes fewer
+                    "parallel": min(_slots.size, lm_parallel) if lm_parallel else _slots.size,
+                    # the context every running call shares (None: LM Studio didn't say, or it isn't loaded)
+                    "context": inst.get("context"), "loaded": inst.get("loaded")})
 
 
 @local_ai_bp.post("/inbox/sort")
@@ -212,7 +297,8 @@ def inbox_sort():
         result, model = complete(messages, sort_schema(ids), "inbox_sort",
                                  max_tokens=min(4096, 200 + TOKENS_PER_EMAIL * len(ids)))
     except LocalAIError as e:
-        log.info("[local-ai] inbox sort of %d emails failed: %s", len(ids), e)
+        log.info("[local-ai] inbox sort of %d emails failed (%s, %d running): %s", len(ids), e.code,
+                 _slots.used, e)
         return _fail(e)
     finally:
         _slots.give()
