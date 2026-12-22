@@ -37,6 +37,8 @@ class FakeLMStudio:
                 self.in_flight -= 1
         if self.mode == "down":
             raise requests.ConnectionError("refused")
+        if self.mode in ERRORS:
+            return _Raw(*ERRORS[self.mode])
         if self.mode == "slow":
             raise requests.Timeout("slow")
         schema = json["response_format"]["json_schema"]["schema"]
@@ -63,6 +65,34 @@ class _Resp:
         return self._data
 
 
+class _Raw(_Resp):
+    def __init__(self, status, text):
+        self.status_code, self.text = status, text
+
+    def json(self):
+        return json.loads(self.text)
+
+
+# What LM Studio answered on 2026-11-22 (from wegter-pc's log), and its message for one prompt too long.
+ERRORS = {
+    "context_full": (400, '{"error":"Engine protocol predict stream returned an error: {\\"code\\":500,'
+                          '\\"message\\":\\"Context size has been exceeded.\\",\\"type\\":\\"server_error\\"}"}'),
+    "context_small": (400, '{"error":"Trying to keep the first 5210 tokens when context the overflows. However, the '
+                           'model is loaded with context length of only 4096 tokens, which is not enough."}'),
+    "html_500": (500, '<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>Error</title>\n'
+                      '</head>\n<body>\n<pre>Internal Server Error</pre>\n</body>\n</html>\n'),
+}
+
+
+def lm_models(context=32768, parallel=4, key="google/gemma-4-12b-qat", loaded=True):
+    """LM Studio's GET /api/v1/models, as documented for 0.4."""
+    inst = [{"id": key, "config": {"context_length": context, "eval_batch_size": 512, "parallel": parallel,
+                                   "flash_attention": True}}] if loaded else []
+    return {"models": [
+        {"type": "embedding", "key": "text-embedding-nomic", "loaded_instances": []},
+        {"type": "llm", "key": key, "loaded_instances": inst, "max_context_length": 131072},
+    ]}
+
 @pytest.fixture
 def client(data_dir, monkeypatch):
     (data_dir / ".secret_key").write_text(SECRET)
@@ -74,7 +104,17 @@ def client(data_dir, monkeypatch):
     users.close()
     monkeypatch.setenv("JOBS_ALLOWED_EMAILS", "zweetztuph@gmail.com,ashley@example.com")
     fake = FakeLMStudio()
+    fake.models = (200, lm_models())
+
+    def get(url, timeout=None, headers=None):
+        assert url == "http://localhost:1234/api/v1/models", url
+        status, body = fake.models
+        return _Resp(body, status)
+
     monkeypatch.setattr(lai.requests, "post", fake.post)
+    monkeypatch.setattr(lai.requests, "get", get)
+    monkeypatch.setattr(lai.jobs_config, "ai_api_base", lambda: "http://localhost:1234/v1")
+    monkeypatch.setattr(lai, "_load_cache", {"at": None, "value": None})
     monkeypatch.setattr(lai.jobs_ai, "health", lambda: (True, ["google/gemma-4-12b-qat"]))
     app = Flask(__name__)
     app.register_blueprint(lai.local_ai_bp)
@@ -99,6 +139,7 @@ def test_only_the_inbox_owner_can_use_it(client):
     health = client.get("/jobs/local-ai/health", headers=auth()).get_json()
     assert health["ok"] is True and health["model_ready"] is True
     assert health["parallel"] == lai.PARALLEL and health["running"] == 0 and health["busy"] is False
+    assert health["context"] == 32768 and health["loaded"] is True
 
 
 def test_sort_returns_one_clean_action_per_email(client):
@@ -185,3 +226,32 @@ def test_summarize_writes_the_batch_note(client):
     out = client.post("/jobs/local-ai/inbox/summarize", json={"lines": ["Mom: Sunday dinner (high)"]},
                       headers=auth()).get_json()
     assert out == {"summary": "Mom needs an answer about Sunday."}
+
+
+def test_health_reports_how_lm_studio_has_the_model_loaded(client, monkeypatch):
+    monkeypatch.setattr(lai, "_slots", lai._Slots(4))
+    client.fake.models = (200, lm_models(context=8192, parallel=2))
+    h = client.get("/jobs/local-ai/health", headers=auth()).get_json()
+    assert (h["context"], h["parallel"], h["loaded"]) == (8192, 2, True), "never more calls than LM Studio takes"
+
+    client.fake.models = (200, lm_models(loaded=False))
+    h = client.get("/jobs/local-ai/health", headers=auth()).get_json()
+    assert (h["context"], h["parallel"], h["loaded"]) == (None, 4, False)
+
+    client.fake.models = (404, {"error": "Unexpected endpoint"})   # LM Studio before 0.4
+    h = client.get("/jobs/local-ai/health", headers=auth()).get_json()
+    assert (h["context"], h["parallel"], h["loaded"]) == (None, 4, None) and h["ok"] is True
+
+
+@pytest.mark.parametrize("mode,code,words", [
+    ("context_full", "context_full", "ran out of context"),
+    ("context_small", "context_small", "(32,768 tokens)"),
+    ("html_500", "lmstudio_failed", "HTTP 500: Error Internal Server Error"),
+])
+def test_lm_studio_errors_come_back_as_codes_the_page_can_act_on(client, mode, code, words):
+    client.fake.mode = mode
+    r = client.post("/jobs/local-ai/inbox/sort", json=BODY, headers=auth())
+    out = r.get_json()
+    assert r.status_code == 424 and out["code"] == code
+    assert words in out["error"] and "<" not in out["error"] and "\n" not in out["error"]
+    assert lai._slots.used == 0
