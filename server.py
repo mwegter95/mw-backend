@@ -362,6 +362,10 @@ app.register_blueprint(orschell_ecommerce_bp)
 from bowling_blueprint import bowling_bp
 app.register_blueprint(bowling_bp)
 
+# ─── Shared bowling sessions (LaneGuide → michaelwegter.com/bowling/#<token>) ─
+from bowling_share_blueprint import bowling_share_bp
+app.register_blueprint(bowling_share_bp)
+
 # ─── PC gaming activity dashboard ────────────────────────────
 # Tracks play sessions published by the agent on the gaming PC and serves the
 # owner-only dashboard at michaelwegter.com/apps/gaming-dashboard. Needs
